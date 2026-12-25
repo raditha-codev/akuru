@@ -206,6 +206,8 @@ int main(int argc, char **argv)
         std::string headerLine;
         while (std::getline(std::cin, headerLine))
         {
+            if (!headerLine.empty() && headerLine.back() == '\r')
+                headerLine.pop_back();
             if (headerLine.empty())
                 continue;
             std::istringstream header(headerLine);
@@ -247,7 +249,14 @@ int main(int argc, char **argv)
             for (int r = 0; r < 15; ++r)
             {
                 std::string row;
-                if (!std::getline(std::cin, row) || row.size() != 15)
+                if (!std::getline(std::cin, row))
+                {
+                    std::cerr << "invalid board row " << r << '\n';
+                    return 1;
+                }
+                if (!row.empty() && row.back() == '\r')
+                    row.pop_back();
+                if (row.size() != 15)
                 {
                     std::cerr << "invalid board row " << r << '\n';
                     return 1;
@@ -266,7 +275,7 @@ int main(int argc, char **argv)
             for (auto &player : players)
                 player.setScore(player.id() == seat ? ownScore : oppScore);
 
-            ProtocolPosition position(players, static_cast<int>(turn), scorelessTurns);
+            ProtocolPosition position(players, static_cast<int>(turn) + 1, scorelessTurns);
             position.setBoard(board);
             position.setCurrentPlayer(seat);
             position.setPlayerOnTurn(seat);
