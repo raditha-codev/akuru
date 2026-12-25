@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstdint>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
@@ -139,6 +140,17 @@ char decodeTile(Letter letter)
     return blank ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : c;
 }
 
+class ProtocolPosition : public GamePosition
+{
+public:
+    ProtocolPosition(const PlayerList &players, int turnNumber, int scorelessTurns)
+        : GamePosition(players)
+    {
+        setTurnNumber(turnNumber);
+        m_scorelessTurnsInARow = scorelessTurns;
+    }
+};
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -191,17 +203,34 @@ int main(int argc, char **argv)
             return 0;
         }
 
-        std::uint32_t seed = 0;
-        std::uint32_t turn = 0;
-        int seat = 0;
-        int ownScore = 0;
-        int oppScore = 0;
-        int bagCount = 0;
-        std::string rack;
-        std::string unseen;
-
-        while (std::cin >> seed >> turn >> seat >> ownScore >> oppScore >> bagCount >> rack >> unseen)
+        std::string headerLine;
+        while (std::getline(std::cin, headerLine))
         {
+            if (headerLine.empty())
+                continue;
+            std::istringstream header(headerLine);
+            std::uint32_t seed = 0;
+            std::uint32_t turn = 0;
+            int seat = 0;
+            int ownScore = 0;
+            int oppScore = 0;
+            int bagCount = 0;
+            std::string rack;
+            std::string unseen;
+            int scorelessTurns = 0;
+            if (!(header >> seed >> turn >> seat >> ownScore >> oppScore >> bagCount >> rack >> unseen))
+            {
+                std::cerr << "invalid position header\n";
+                return 1;
+            }
+            if (header >> scorelessTurns)
+            {
+                if (scorelessTurns < 0)
+                {
+                    std::cerr << "invalid scoreless turns\n";
+                    return 1;
+                }
+            }
             if (rack == "-")
                 rack.clear();
             if (unseen == "-")
@@ -218,7 +247,7 @@ int main(int argc, char **argv)
             for (int r = 0; r < 15; ++r)
             {
                 std::string row;
-                if (!(std::cin >> row) || row.size() != 15)
+                if (!std::getline(std::cin, row) || row.size() != 15)
                 {
                     std::cerr << "invalid board row " << r << '\n';
                     return 1;
@@ -237,10 +266,7 @@ int main(int argc, char **argv)
             for (auto &player : players)
                 player.setScore(player.id() == seat ? ownScore : oppScore);
 
-            Game game;
-            game.setPlayers(players);
-            game.addPosition();
-            auto &position = game.currentPosition();
+            ProtocolPosition position(players, static_cast<int>(turn), scorelessTurns);
             position.setBoard(board);
             position.setCurrentPlayer(seat);
             position.setPlayerOnTurn(seat);
