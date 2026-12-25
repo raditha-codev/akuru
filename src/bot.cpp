@@ -71,7 +71,7 @@ struct Deadline
             return false;
         if (hit)
             return true;
-        if ((++checks & 63) == 0 && std::chrono::steady_clock::now() >= limit)
+        if ((++checks & 7) == 0 && std::chrono::steady_clock::now() >= limit)
         {
             hit = true;
             return true;
@@ -244,7 +244,7 @@ Move solveEndgameV3(const GamePosition &position, Deadline &deadline)
     constexpr int bound = std::numeric_limits<int>::max();
     for (const auto &move : rootMoves)
     {
-        if (!ranked.empty() && deadline.expired())
+        if (deadline.expired())
             break;
         auto next = position;
         advance(next, move, true);
