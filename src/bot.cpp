@@ -1,6 +1,7 @@
 #include "bot.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -35,6 +36,49 @@ using Quackle::Move;
 using Quackle::MoveList;
 
 enum class Policy { V1, V2, V3 };
+
+struct Deadline
+{
+    bool enabled = false;
+    std::chrono::steady_clock::time_point limit{};
+    std::uint64_t checks = 0;
+    bool hit = false;
+
+    static Deadline fromMs(std::uint32_t ms)
+    {
+        if (ms == 0)
+            return {};
+        return {true, std::chrono::steady_clock::now() + std::chrono::milliseconds(ms), 0, false};
+    }
+
+    bool expired()
+    {
+        if (!enabled)
+            return false;
+        if (hit)
+            return true;
+        if (std::chrono::steady_clock::now() >= limit)
+        {
+            hit = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool expiredPeriodic()
+    {
+        if (!enabled)
+            return false;
+        if (hit)
+            return true;
+        if ((++checks & 63) == 0 && std::chrono::steady_clock::now() >= limit)
+        {
+            hit = true;
+            return true;
+        }
+        return false;
+    }
+};
 
 struct Search
 {
@@ -130,8 +174,10 @@ MoveList endgameMoves(const GamePosition &position, int width, Policy policy)
 }
 
 int negamax(const GamePosition &position, int depth, int alpha, int beta, Policy policy,
-            Move *bestMove = nullptr, int ply = 0)
+            Deadline &deadline, Move *bestMove = nullptr, int ply = 0)
 {
+    if (deadline.expiredPeriodic())
+        return 0;
     const int seat = position.currentPlayer().id();
     if (depth == 0)
         return scoreSpread(position, seat) + rackSpread(position);
@@ -145,7 +191,9 @@ int negamax(const GamePosition &position, int depth, int alpha, int beta, Policy
         advance(next, move, depth > 1);
         // Quackle leaves the mover on turn in terminal positions.
         const int value = next.gameOver() ? scoreSpread(next, seat)
-                                         : -negamax(next, depth - 1, -beta, -alpha, policy, nullptr, ply + 1);
+                                         : -negamax(next, depth - 1, -beta, -alpha, policy, deadline, nullptr, ply + 1);
+        if (deadline.hit)
+            return 0;
         if (value > best)
         {
             best = value;
@@ -159,8 +207,10 @@ int negamax(const GamePosition &position, int depth, int alpha, int beta, Policy
     return best;
 }
 
-bool provesWin(const GamePosition &position, int depth, int seat, int ply)
+bool provesWin(const GamePosition &position, int depth, int seat, int ply, Deadline &deadline)
 {
+    if (deadline.expiredPeriodic())
+        return false;
     if (position.gameOver())
         return scoreSpread(position, seat) > 0;
     if (depth == 0)
@@ -172,44 +222,56 @@ bool provesWin(const GamePosition &position, int depth, int seat, int ply)
     {
         auto next = position;
         advance(next, move, depth > 1);
-        if (provesWin(next, depth - 1, seat, ply + 1) == ourTurn)
+        const bool wins = provesWin(next, depth - 1, seat, ply + 1, deadline);
+        if (deadline.hit)
+            return false;
+        if (wins == ourTurn)
             return ourTurn;
     }
     return !ourTurn;
 }
 
-Move solveEndgameV3(const GamePosition &position)
+Move solveEndgameV3(const GamePosition &position, Deadline &deadline)
 {
     struct ScoredMove
     {
         Move move;
         int spread;
     };
+    const auto rootMoves = endgameMoves(position, 20, Policy::V3);
     std::vector<ScoredMove> ranked;
     const int seat = position.currentPlayer().id();
     constexpr int bound = std::numeric_limits<int>::max();
-    for (const auto &move : endgameMoves(position, 20, Policy::V3))
+    for (const auto &move : rootMoves)
     {
+        if (!ranked.empty() && deadline.expired())
+            break;
         auto next = position;
         advance(next, move, true);
         const int spread = next.gameOver() ? scoreSpread(next, seat)
-            : -negamax(next, 7, -bound, bound, Policy::V3, nullptr, 1);
+            : -negamax(next, 7, -bound, bound, Policy::V3, deadline, nullptr, 1);
+        if (deadline.hit)
+            break;
         ranked.push_back({move, spread});
     }
+    if (ranked.empty())
+        return rootMoves.front();
     std::stable_sort(ranked.begin(), ranked.end(), [](const auto &lhs, const auto &rhs) {
         return lhs.spread > rhs.spread;
     });
     for (const auto &candidate : ranked)
     {
+        if (deadline.expired())
+            break;
         auto next = position;
         advance(next, candidate.move, true);
-        if (provesWin(next, 7, seat, 1))
+        if (provesWin(next, 7, seat, 1, deadline) && !deadline.hit)
             return candidate.move;
     }
     return ranked.front().move;
 }
 
-Move solveEndgame(GamePosition position, Policy policy)
+Move solveEndgame(GamePosition position, Policy policy, Deadline &deadline)
 {
     const auto tiles = unseenTiles(position);
     if (tiles.size() > static_cast<std::size_t>(QUACKLE_PARAMETERS->rackSize()))
@@ -218,11 +280,11 @@ Move solveEndgame(GamePosition position, Policy policy)
     std::sort(unseen.begin(), unseen.end());
     position.setPlayerRack(opponentId(position), Quackle::Rack(unseen), false);
     if (policy == Policy::V3)
-        return solveEndgameV3(position);
+        return solveEndgameV3(position, deadline);
 
     auto best = Move::createPassMove();
     constexpr int bound = std::numeric_limits<int>::max();
-    negamax(position, policy == Policy::V2 ? 6 : 4, -bound, bound, policy, &best);
+    negamax(position, policy == Policy::V2 ? 6 : 4, -bound, bound, policy, deadline, &best);
     return best;
 }
 
@@ -386,7 +448,7 @@ double rollout(GamePosition position, const Move &candidate, const Quackle::Boar
 }
 
 double exactSplitValue(GamePosition position, const Move &candidate, const Quackle::Board *candidateBoard,
-                       Quackle::LetterString order, int botSeat)
+                       Quackle::LetterString order, int botSeat, Deadline &deadline)
 {
     position.setDrawingOrder(order);
     advance(position, candidate, !candidateBoard);
@@ -397,12 +459,16 @@ double exactSplitValue(GamePosition position, const Move &candidate, const Quack
     if (!position.gameOver() && position.bag().empty())
     {
         constexpr int bound = std::numeric_limits<int>::max();
-        spread = -negamax(position, 4, -bound, bound, Policy::V3);
+        spread = -negamax(position, 4, -bound, bound, Policy::V3, deadline);
+        if (deadline.hit)
+            return 0;
     }
     else
     {
         while (!position.gameOver())
         {
+            if (deadline.expiredPeriodic())
+                return 0;
             order = order.substr(0, position.bag().size());
             position.setDrawingOrder(order);
             advance(position, fastReply(position), true);
@@ -413,7 +479,7 @@ double exactSplitValue(GamePosition position, const Move &candidate, const Quack
     return win + 0.001 * spread;
 }
 
-Move simulate(const GamePosition &position, std::mt19937_64 &rng, Policy policy)
+Move simulate(const GamePosition &position, std::mt19937_64 &rng, Policy policy, Deadline &deadline)
 {
     const auto search = rolloutSearch(position.bag().size() <= 7, policy);
     const auto bagSize = static_cast<std::size_t>(position.bag().size());
@@ -451,7 +517,11 @@ Move simulate(const GamePosition &position, std::mt19937_64 &rng, Policy policy)
     if (exact)
     {
         auto sampled = position;
+        int completedSplits = 0;
+        std::vector<double> splitValues(candidates.size());
         const auto evaluateSplit = [&](std::size_t first, std::size_t second) {
+            if (deadline.expired())
+                return;
             Quackle::LetterString rack;
             Quackle::LetterString order;
             for (std::size_t i = 0; i < unseen.size(); ++i)
@@ -461,30 +531,46 @@ Move simulate(const GamePosition &position, std::mt19937_64 &rng, Policy policy)
             bag.toss(order);
             sampled.setPlayerRack(otherSeat, Quackle::Rack(rack), false);
             sampled.setBag(bag);
-            for (auto &candidate : candidates)
+            for (std::size_t idx = 0; idx < candidates.size(); ++idx)
             {
-                double value = exactSplitValue(sampled, candidate.move, candidate.board.get(), order, botSeat);
+                const auto &candidate = candidates[idx];
+                double value = exactSplitValue(sampled, candidate.move, candidate.board.get(), order, botSeat, deadline);
+                if (deadline.hit)
+                    return;
                 if (order.size() == 2 && order[0] != order[1]
                     && candidate.move.usedTiles().size() < order.size())
                 {
                     std::iter_swap(order.begin(), order.begin() + 1);
-                    value = (value + exactSplitValue(sampled, candidate.move, candidate.board.get(), order, botSeat)) / 2;
+                    const double secondValue = exactSplitValue(
+                        sampled, candidate.move, candidate.board.get(), order, botSeat, deadline);
                     std::iter_swap(order.begin(), order.begin() + 1);
+                    if (deadline.hit)
+                        return;
+                    value = (value + secondValue) / 2;
                 }
-                candidate.total += value;
+                splitValues[idx] = value;
             }
+            for (std::size_t idx = 0; idx < candidates.size(); ++idx)
+                candidates[idx].total += splitValues[idx];
+            ++completedSplits;
         };
-        for (std::size_t i = 0; i < unseen.size(); ++i)
+        for (std::size_t i = 0; i < unseen.size() && !deadline.hit; ++i)
             if (bagSize == 1)
                 evaluateSplit(i, unseen.size());
             else
-                for (std::size_t j = i + 1; j < unseen.size(); ++j)
+                for (std::size_t j = i + 1; j < unseen.size() && !deadline.hit; ++j)
                     evaluateSplit(i, j);
+        if (completedSplits == 0)
+            return moves.front();
         return std::max_element(candidates.begin(), candidates.end(), byTotal)->move;
     }
+    int completedIterations = 0;
     const auto iterations = [&](int count) {
+        std::vector<double> iterValues(candidates.size());
         for (int i = 0; i < count; ++i)
         {
+            if (deadline.expired())
+                return;
             auto order = unseen;
             std::shuffle(order.begin(), order.end(), rng);
             auto rack = takeTail(order, order.size() - bagSize);
@@ -496,31 +582,44 @@ Move simulate(const GamePosition &position, std::mt19937_64 &rng, Policy policy)
             sampled.setPlayerRack(otherSeat, Quackle::Rack(rack), false);
             sampled.setBag(bag);
             const auto exchangeSeed = rng();
-            for (auto &candidate : candidates)
-                candidate.total += rollout(sampled, candidate.move, candidate.board.get(), order,
-                                           exchangeSeed, search.plies, botSeat, policy, spreadWeight);
+            for (std::size_t idx = 0; idx < candidates.size(); ++idx)
+            {
+                if (deadline.expired())
+                    return;
+                const auto &candidate = candidates[idx];
+                iterValues[idx] = rollout(sampled, candidate.move, candidate.board.get(), order,
+                                          exchangeSeed, search.plies, botSeat, policy, spreadWeight);
+            }
+            for (std::size_t idx = 0; idx < candidates.size(); ++idx)
+                candidates[idx].total += iterValues[idx];
+            ++completedIterations;
         }
     };
     iterations(search.firstIterations);
-    if (candidates.size() > static_cast<std::size_t>(search.survivors))
+    if (completedIterations == 0)
+        return moves.front();
+    if (!deadline.hit && candidates.size() > static_cast<std::size_t>(search.survivors))
     {
         std::stable_sort(candidates.begin(), candidates.end(),
                          [&](const Candidate &lhs, const Candidate &rhs) { return byTotal(rhs, lhs); });
         candidates.resize(search.survivors);
     }
-    iterations(search.finalIterations);
+    if (!deadline.hit)
+        iterations(search.finalIterations);
     return std::max_element(candidates.begin(), candidates.end(), byTotal)->move;
 }
 
-Move chooseMove(const GamePosition &position, std::uint32_t seed, std::uint32_t deal, Policy policy)
+Move chooseMove(const GamePosition &position, std::uint32_t seed, std::uint32_t deal, Policy policy,
+                std::uint32_t maxMoveMs = 0)
 {
+    auto deadline = Deadline::fromMs(maxMoveMs);
     if (position.bag().empty())
-        return solveEndgame(position, policy);
+        return solveEndgame(position, policy, deadline);
 
     std::seed_seq sequence{seed, deal, static_cast<std::uint32_t>(position.turnNumber()),
                            static_cast<std::uint32_t>(position.currentPlayer().id())};
     std::mt19937_64 rng(sequence);
-    return simulate(position, rng, policy);
+    return simulate(position, rng, policy, deadline);
 }
 
 } // namespace
@@ -555,17 +654,18 @@ Quackle::ComputerPlayer *BotV2::clone()
     return new BotV2(seed_, deal_);
 }
 
-BotV3::BotV3(std::uint32_t seed, std::uint32_t deal) : seed_(seed), deal_(deal)
+BotV3::BotV3(std::uint32_t seed, std::uint32_t deal, std::uint32_t maxMoveMs)
+    : seed_(seed), deal_(deal), maxMoveMs_(maxMoveMs)
 {
     m_name = MARK_UV("v3");
 }
 
 Quackle::Move BotV3::move()
 {
-    return chooseMove(currentPosition(), seed_, deal_, Policy::V3);
+    return chooseMove(currentPosition(), seed_, deal_, Policy::V3, maxMoveMs_);
 }
 
 Quackle::ComputerPlayer *BotV3::clone()
 {
-    return new BotV3(seed_, deal_);
+    return new BotV3(seed_, deal_, maxMoveMs_);
 }

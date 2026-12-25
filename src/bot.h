@@ -39,11 +39,12 @@ private:
 class BotV3 final : public Quackle::ComputerPlayer
 {
 public:
-    BotV3(std::uint32_t seed, std::uint32_t deal);
+    BotV3(std::uint32_t seed, std::uint32_t deal, std::uint32_t maxMoveMs = 0);
     Quackle::Move move() override;
     Quackle::ComputerPlayer *clone() override;
 
 private:
     std::uint32_t seed_;
     std::uint32_t deal_;
+    std::uint32_t maxMoveMs_;
 };
